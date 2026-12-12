@@ -21,9 +21,15 @@ typedef struct {
     double length;
 } DeblurParams;
 
+typedef struct {
+    double angle;
+    double length;
+} MotionReport;
+
 const char *algorithm_name(Algorithm algorithm);
 void deblur_default_params(Algorithm algorithm, DeblurParams *params);
 unsigned char *deblur_region(const unsigned char *pixels, int width, int height,
-                             Algorithm algorithm, const DeblurParams *params);
+                             Algorithm algorithm, const DeblurParams *params,
+                             MotionReport *report);
 
 #endif

@@ -437,8 +437,13 @@ static void extract_padded(const double *source, int width, int height,
 }
 
 unsigned char *deblur_region(const unsigned char *pixels, int width, int height,
-                             Algorithm algorithm, const DeblurParams *params)
+                             Algorithm algorithm, const DeblurParams *params,
+                             MotionReport *report)
 {
+    if (report) {
+        report->angle = 0.0;
+        report->length = 0.0;
+    }
     if (!params)
         return NULL;
     double sigma = params->sigma;
@@ -476,6 +481,10 @@ unsigned char *deblur_region(const unsigned char *pixels, int width, int height,
         int needed = (int)ceil(motion_length);
         if (padding < needed)
             padding = needed;
+        if (report) {
+            report->angle = motion_angle;
+            report->length = motion_length;
+        }
     }
 
     for (int origin_y = 0; origin_y < height; origin_y += BLOCK_SIZE) {

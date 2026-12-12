@@ -35,6 +35,7 @@ typedef struct {
     GdkPixbuf *base;
     ZoneList zones;
     DeblurParams params[ALGORITHM_COUNT];
+    MotionReport motion;
     unsigned char *results[ALGORITHM_COUNT];
     int result_width;
     int result_height;
@@ -66,6 +67,7 @@ typedef struct {
 typedef struct {
     AppContext *context;
     ZoneList zones;
+    MotionReport motion;
     unsigned char *images[ALGORITHM_COUNT];
     int width;
     int height;
@@ -139,6 +141,40 @@ static void canvas_to_image(AppContext *context, double canvas_x, double canvas_
         y = (double)context->image->height;
     *image_x = (int)lround(x);
     *image_y = (int)lround(y);
+}
+
+static void draw_motion_arrow(cairo_t *cr, double center_x, double center_y,
+                              double angle, double length)
+{
+    const double pi = 3.14159265358979323846;
+    double radians = angle * pi / 180.0;
+    double reach = length * 1.2;
+    if (reach < 24.0)
+        reach = 24.0;
+    double half = reach / 2.0;
+    double head = reach * 0.25;
+    if (head < 5.0)
+        head = 5.0;
+    double head_angle = pi / 7.0;
+
+    double start_x = center_x - cos(radians) * half;
+    double start_y = center_y - sin(radians) * half;
+    double end_x = center_x + cos(radians) * half;
+    double end_y = center_y + sin(radians) * half;
+
+    cairo_set_source_rgba(cr, 1.0, 0.85, 0.2, 0.75);
+    cairo_set_line_width(cr, 3.0);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to(cr, start_x, start_y);
+    cairo_line_to(cr, end_x, end_y);
+    cairo_stroke(cr);
+
+    for (int side = -1; side <= 1; side += 2) {
+        double barb = radians + pi + (double)side * head_angle;
+        cairo_move_to(cr, end_x, end_y);
+        cairo_line_to(cr, end_x + cos(barb) * head, end_y + sin(barb) * head);
+        cairo_stroke(cr);
+    }
 }
 
 static gboolean on_canvas_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
@@ -324,14 +360,29 @@ static gboolean on_result_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
 
     double scale = fmin((double)allocation.width / (double)context->result_width,
                         (double)allocation.height / (double)context->result_height);
+    double offset_x = ((double)allocation.width - (double)context->result_width * scale) / 2.0;
+    double offset_y = ((double)allocation.height - (double)context->result_height * scale) / 2.0;
     cairo_save(cr);
-    cairo_translate(cr,
-                    ((double)allocation.width - (double)context->result_width * scale) / 2.0,
-                    ((double)allocation.height - (double)context->result_height * scale) / 2.0);
+    cairo_translate(cr, offset_x, offset_y);
     cairo_scale(cr, scale, scale);
     gdk_cairo_set_source_pixbuf(cr, pixbuf, 0.0, 0.0);
     cairo_paint(cr);
     cairo_restore(cr);
+
+    if (algorithm == ALGORITHM_MOTION) {
+        char caption[96];
+        draw_motion_arrow(cr,
+                          offset_x + (double)context->result_width * scale / 2.0,
+                          offset_y + (double)context->result_height * scale / 2.0,
+                          context->motion.angle, context->motion.length * scale);
+        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 11.0);
+        g_snprintf(caption, sizeof(caption), "motion %.0f deg, length %d px",
+                   context->motion.angle, (int)context->motion.length);
+        cairo_set_source_rgba(cr, 1.0, 0.85, 0.2, 0.9);
+        cairo_move_to(cr, offset_x + 8.0, offset_y + 16.0);
+        cairo_show_text(cr, caption);
+    }
 
     g_object_unref(pixbuf);
     return TRUE;
@@ -387,13 +438,30 @@ static gboolean on_viewer_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
 
     double scale = fmin((double)allocation.width / (double)viewer->width,
                         (double)allocation.height / (double)viewer->height);
+    double offset_x = ((double)allocation.width - (double)viewer->width * scale) / 2.0;
+    double offset_y = ((double)allocation.height - (double)viewer->height * scale) / 2.0;
     cairo_save(cr);
-    cairo_translate(cr, ((double)allocation.width - (double)viewer->width * scale) / 2.0,
-                    ((double)allocation.height - (double)viewer->height * scale) / 2.0);
+    cairo_translate(cr, offset_x, offset_y);
     cairo_scale(cr, scale, scale);
     gdk_cairo_set_source_pixbuf(cr, viewer->pixbuf, 0.0, 0.0);
     cairo_paint(cr);
     cairo_restore(cr);
+
+    if (viewer->algorithm == ALGORITHM_MOTION) {
+        char caption[96];
+        draw_motion_arrow(cr,
+                          offset_x + (double)viewer->width * scale / 2.0,
+                          offset_y + (double)viewer->height * scale / 2.0,
+                          viewer->context->motion.angle,
+                          viewer->context->motion.length * scale);
+        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 13.0);
+        g_snprintf(caption, sizeof(caption), "motion %.0f deg, length %d px",
+                   viewer->context->motion.angle, (int)viewer->context->motion.length);
+        cairo_set_source_rgba(cr, 1.0, 0.85, 0.2, 0.9);
+        cairo_move_to(cr, offset_x + 12.0, offset_y + 22.0);
+        cairo_show_text(cr, caption);
+    }
     return TRUE;
 }
 
@@ -700,6 +768,7 @@ static gboolean apply_outcome(gpointer data)
         context->results[algorithm] = outcome->images[algorithm];
     context->result_width = outcome->width;
     context->result_height = outcome->height;
+    context->motion = outcome->motion;
 
     g_free(outcome);
     context->busy = 0;
@@ -733,6 +802,7 @@ static gpointer work(gpointer data)
     outcome->zones = detect_blur_zones(job->image, job->selection);
 
     size_t total = (size_t)job->image->width * (size_t)job->image->height * 3;
+    MotionReport report = outcome->motion;
     for (int algorithm = 0; algorithm < ALGORITHM_COUNT; algorithm++) {
         unsigned char *pixels = malloc(total);
         if (!pixels)
@@ -747,8 +817,12 @@ static gpointer work(gpointer data)
                 continue;
             DeblurParams parameters = job->params[algorithm];
             parameters.sigma = parameters.sigma > 0.0 ? parameters.sigma : zone->sigma;
+            MotionReport zone_report;
             unsigned char *restored = deblur_region(crop, zone->width, zone->height,
-                                                    (Algorithm)algorithm, &parameters);
+                                                    (Algorithm)algorithm, &parameters,
+                                                    &zone_report);
+            if (index == 0 && algorithm == ALGORITHM_MOTION)
+                report = zone_report;
             if (restored) {
                 image_paste_region(pixels, job->image->width, zone->x, zone->y,
                                    zone->width, zone->height, restored);
@@ -759,6 +833,7 @@ static gpointer work(gpointer data)
         outcome->images[algorithm] = pixels;
     }
 
+    outcome->motion = report;
     g_free(job);
     g_idle_add(apply_outcome, outcome);
     return NULL;

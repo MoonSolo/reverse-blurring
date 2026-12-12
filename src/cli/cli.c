@@ -275,7 +275,7 @@ int cli_run(int argc, char **argv)
         DeblurParams params = options.params;
         params.sigma = params.sigma > 0.0 ? params.sigma : zone->sigma;
         unsigned char *restored = deblur_region(crop, zone->width, zone->height,
-                                                options.algorithm, &params);
+                                                options.algorithm, &params, NULL);
         if (restored) {
             image_paste_region(pixels, image->width, zone->x, zone->y,
                                zone->width, zone->height, restored);
