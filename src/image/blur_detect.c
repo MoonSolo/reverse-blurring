@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "blur_detect.h"
+#include "image/blur_detect.h"
 
 #define TILE 40
 #define SAMPLES_PER_TILE 12

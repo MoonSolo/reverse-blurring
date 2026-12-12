@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "image.h"
+#include "image/image.h"
 
 static void update_luma(Image *image)
 {
@@ -54,6 +54,29 @@ Image *image_load(const char *path)
     g_object_unref(pixbuf);
     update_luma(image);
     return image;
+}
+
+unsigned char *image_extract_region(const unsigned char *pixels, int width,
+                                    int x, int y, int region_width, int region_height)
+{
+    unsigned char *region = malloc((size_t)region_width * (size_t)region_height * 3);
+    if (!region)
+        return NULL;
+    for (int row = 0; row < region_height; row++)
+        memcpy(region + (size_t)row * (size_t)region_width * 3,
+               pixels + ((size_t)(y + row) * (size_t)width + (size_t)x) * 3,
+               (size_t)region_width * 3);
+    return region;
+}
+
+void image_paste_region(unsigned char *pixels, int width,
+                        int x, int y, int region_width, int region_height,
+                        const unsigned char *region)
+{
+    for (int row = 0; row < region_height; row++)
+        memcpy(pixels + ((size_t)(y + row) * (size_t)width + (size_t)x) * 3,
+               region + (size_t)row * (size_t)region_width * 3,
+               (size_t)region_width * 3);
 }
 
 int image_save(const Image *image, const char *path)

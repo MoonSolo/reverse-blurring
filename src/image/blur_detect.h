@@ -1,7 +1,7 @@
 #ifndef BLUR_DETECT_H
 #define BLUR_DETECT_H
 
-#include "image.h"
+#include "image/image.h"
 
 typedef struct {
     int x;

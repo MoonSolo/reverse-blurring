@@ -2,23 +2,28 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "deblur.h"
-#include "fft.h"
+#include "processing/deblur.h"
+#include "processing/fft.h"
 
 #define KERNEL_SIZE 64
 #define BLOCK_SIZE 512
-#define WIENER_NOISE 0.03
-#define WIENER_CUTOFF 0.22
-#define TV_WEIGHT 0.02
-#define UNSHARP_AMOUNT 1.5
-#define RL_ITERATIONS 25
+#define DEFAULT_SIGMA 0.0
+#define DEFAULT_ITERATIONS 25
+#define DEFAULT_NOISE 0.03
+#define DEFAULT_CUTOFF 0.22
+#define DEFAULT_TV_WEIGHT 0.02
+#define DEFAULT_AMOUNT 1.5
+#define DEFAULT_ANGLE -1.0
+#define DEFAULT_LENGTH 0.0
 #define WORK_BUDGET 3000000.0
+#define PI 3.14159265358979323846
 
 static const char *ALGORITHM_NAMES[ALGORITHM_COUNT] = {
     "Wiener (spectral)",
     "Richardson-Lucy",
     "TV regularised RL",
     "Unsharp mask",
+    "Motion (directional)",
 };
 
 const char *algorithm_name(Algorithm algorithm)
@@ -26,6 +31,21 @@ const char *algorithm_name(Algorithm algorithm)
     if (algorithm < 0 || algorithm >= ALGORITHM_COUNT)
         return "";
     return ALGORITHM_NAMES[algorithm];
+}
+
+void deblur_default_params(Algorithm algorithm, DeblurParams *params)
+{
+    (void)algorithm;
+    if (!params)
+        return;
+    params->sigma = DEFAULT_SIGMA;
+    params->iterations = DEFAULT_ITERATIONS;
+    params->noise = DEFAULT_NOISE;
+    params->cutoff = DEFAULT_CUTOFF;
+    params->tv_weight = DEFAULT_TV_WEIGHT;
+    params->amount = DEFAULT_AMOUNT;
+    params->angle = DEFAULT_ANGLE;
+    params->length = DEFAULT_LENGTH;
 }
 
 static void gaussian_kernel(double sigma, double *kernel, int *radius)
@@ -104,11 +124,10 @@ static int next_power_of_two(int value)
     return result;
 }
 
-static void wiener(const double *source, double *target, int width, int height, double sigma)
+static void spectral_restore(const double *source, double *target, int width, int height,
+                             const double *psf, int radius, double noise, double cutoff)
 {
-    double kernel[KERNEL_SIZE];
-    int radius = 0;
-    gaussian_kernel(sigma, kernel, &radius);
+    int psf_width = 2 * radius + 1;
 
     int transform_width = next_power_of_two(width);
     int transform_height = next_power_of_two(height);
@@ -136,7 +155,7 @@ static void wiener(const double *source, double *target, int width, int height, 
         for (int offset_x = -radius; offset_x <= radius; offset_x++) {
             int column = ((offset_x % transform_width) + transform_width) % transform_width;
             psf_real[(size_t)row * (size_t)transform_width + (size_t)column] =
-                kernel[offset_y + radius] * kernel[offset_x + radius];
+                psf[(size_t)(offset_y + radius) * (size_t)psf_width + (size_t)(offset_x + radius)];
         }
     }
     fft_2d(psf_real, psf_imag, transform_width, transform_height, 0);
@@ -157,9 +176,9 @@ static void wiener(const double *source, double *target, int width, int height, 
                                      ? (double)column / (double)transform_width
                                      : -(double)(transform_width - column) / (double)transform_width;
             double magnitude = psf_real[index] * psf_real[index] + psf_imag[index] * psf_imag[index];
-            double weight_real = psf_real[index] / (magnitude + WIENER_NOISE);
-            double weight_imag = -psf_imag[index] / (magnitude + WIENER_NOISE);
-            double frequency = hypot(frequency_x, frequency_y) / WIENER_CUTOFF;
+            double weight_real = psf_real[index] / (magnitude + noise);
+            double weight_imag = -psf_imag[index] / (magnitude + noise);
+            double frequency = hypot(frequency_x, frequency_y) / cutoff;
             double taper = exp(-frequency * frequency * frequency * frequency);
             weight_real *= taper;
             weight_imag *= taper;
@@ -181,6 +200,94 @@ static void wiener(const double *source, double *target, int width, int height, 
     free(imag);
     free(psf_real);
     free(psf_imag);
+}
+
+static void wiener(const double *source, double *target, int width, int height, double sigma,
+                   double noise, double cutoff)
+{
+    double kernel[KERNEL_SIZE];
+    int radius = 0;
+    gaussian_kernel(sigma, kernel, &radius);
+    if (radius < 1)
+        radius = 1;
+    int size = 2 * radius + 1;
+    double *psf = malloc(sizeof(double) * (size_t)size * (size_t)size);
+    if (!psf)
+        return;
+    for (int row = 0; row < size; row++)
+        for (int column = 0; column < size; column++)
+            psf[(size_t)row * (size_t)size + (size_t)column] = kernel[row] * kernel[column];
+    spectral_restore(source, target, width, height, psf, radius, noise, cutoff);
+    free(psf);
+}
+
+static double estimate_motion_angle(const double *luma, int width, int height)
+{
+    double sum_x = 0.0;
+    double sum_y = 0.0;
+    double sum_xy = 0.0;
+    if (width < 3 || height < 3)
+        return 0.0;
+    for (int row = 1; row < height - 1; row++) {
+        for (int column = 1; column < width - 1; column++) {
+            size_t index = (size_t)row * (size_t)width + (size_t)column;
+            double gradient_x = luma[index + 1] - luma[index - 1];
+            double gradient_y = luma[index + (size_t)width] - luma[index - (size_t)width];
+            sum_x += gradient_x * gradient_x;
+            sum_y += gradient_y * gradient_y;
+            sum_xy += gradient_x * gradient_y;
+        }
+    }
+    if (sum_x <= 0.0 && sum_y <= 0.0)
+        return 0.0;
+    double sharpest = 0.5 * atan2(2.0 * sum_xy, sum_x - sum_y);
+    double moved = sharpest + PI / 2.0;
+    while (moved < 0.0)
+        moved += PI;
+    while (moved >= PI)
+        moved -= PI;
+    return moved * 180.0 / PI;
+}
+
+static void motion(const double *source, double *target, int width, int height,
+                   double length, double angle, double noise, double cutoff)
+{
+    int radius = (int)ceil(length);
+    if (radius < 1)
+        radius = 1;
+    if (radius > KERNEL_SIZE / 2)
+        radius = KERNEL_SIZE / 2;
+    int size = 2 * radius + 1;
+    double *psf = calloc((size_t)size * (size_t)size, sizeof(double));
+    if (!psf)
+        return;
+
+    double radians = angle * PI / 180.0;
+    double step_x = cos(radians);
+    double step_y = sin(radians);
+    int steps = (int)round(length);
+    if (steps < 1)
+        steps = 1;
+
+    double total = 0.0;
+    for (int index = 0; index <= steps; index++) {
+        double position = (double)index / (double)steps - 0.5;
+        int column = (int)lround(position * length * step_x) + radius;
+        int row = (int)lround(position * length * step_y) + radius;
+        if (column < 0 || row < 0 || column >= size || row >= size)
+            continue;
+        psf[(size_t)row * (size_t)size + (size_t)column] += 1.0;
+        total += 1.0;
+    }
+    if (total <= 0.0) {
+        free(psf);
+        return;
+    }
+    for (size_t index = 0; index < (size_t)size * (size_t)size; index++)
+        psf[index] /= total;
+
+    spectral_restore(source, target, width, height, psf, radius, noise, cutoff);
+    free(psf);
 }
 
 static void tv_flow(const double *source, double *target, int width, int height, double weight)
@@ -229,7 +336,7 @@ static void tv_flow(const double *source, double *target, int width, int height,
 }
 
 static void richardson_lucy(const double *source, double *target, int width, int height,
-                            double sigma, int iterations, int regularised)
+                            double sigma, int iterations, int regularised, double tv_weight)
 {
     size_t total = (size_t)width * (size_t)height;
     double *estimate = malloc(sizeof(double) * total);
@@ -264,7 +371,7 @@ static void richardson_lucy(const double *source, double *target, int width, int
 
         if (regularised) {
             blur_separable(estimate, relaxed, width, height, 0.7);
-            tv_flow(relaxed, flow, width, height, TV_WEIGHT);
+            tv_flow(relaxed, flow, width, height, tv_weight);
             for (size_t index = 0; index < total; index++)
                 estimate[index] = clamp01(estimate[index] + (flow[index] - relaxed[index]));
         }
@@ -278,7 +385,8 @@ static void richardson_lucy(const double *source, double *target, int width, int
     free(flow);
 }
 
-static void unsharp(const double *source, double *target, int width, int height, double sigma)
+static void unsharp(const double *source, double *target, int width, int height, double sigma,
+                    double amount)
 {
     size_t total = (size_t)width * (size_t)height;
     double *softened = malloc(sizeof(double) * total);
@@ -286,7 +394,7 @@ static void unsharp(const double *source, double *target, int width, int height,
         return;
     blur_separable(source, softened, width, height, sigma < 1.0 ? 1.0 : sigma);
     for (size_t index = 0; index < total; index++)
-        target[index] = clamp01(source[index] + UNSHARP_AMOUNT * (source[index] - softened[index]));
+        target[index] = clamp01(source[index] + amount * (source[index] - softened[index]));
     free(softened);
 }
 
@@ -329,8 +437,11 @@ static void extract_padded(const double *source, int width, int height,
 }
 
 unsigned char *deblur_region(const unsigned char *pixels, int width, int height,
-                             Algorithm algorithm, double sigma)
+                             Algorithm algorithm, const DeblurParams *params)
 {
+    if (!params)
+        return NULL;
+    double sigma = params->sigma;
     if (width <= 0 || height <= 0 || sigma <= 0.0)
         return NULL;
 
@@ -351,6 +462,21 @@ unsigned char *deblur_region(const unsigned char *pixels, int width, int height,
     int padding = (int)ceil(3.0 * sigma);
     if (padding < 4)
         padding = 4;
+
+    double motion_angle = 0.0;
+    double motion_length = 0.0;
+    if (algorithm == ALGORITHM_MOTION) {
+        motion_angle = params->angle >= 0.0 ? params->angle
+                                            : estimate_motion_angle(luma, width, height);
+        motion_length = params->length > 0.0 ? params->length : 2.0 * sigma * 1.6;
+        if (motion_length < 3.0)
+            motion_length = 3.0;
+        if (motion_length > 63.0)
+            motion_length = 63.0;
+        int needed = (int)ceil(motion_length);
+        if (padding < needed)
+            padding = needed;
+    }
 
     for (int origin_y = 0; origin_y < height; origin_y += BLOCK_SIZE) {
         int block_height = height - origin_y;
@@ -376,22 +502,27 @@ unsigned char *deblur_region(const unsigned char *pixels, int width, int height,
                            padding, padded);
             memcpy(restored, padded, sizeof(double) * padded_total);
 
-            int iterations = iteration_count(padded_width * padded_height, RL_ITERATIONS);
+            int iterations = iteration_count(padded_width * padded_height, params->iterations);
             switch (algorithm) {
             case ALGORITHM_WIENER:
-                wiener(padded, restored, padded_width, padded_height, sigma);
+                wiener(padded, restored, padded_width, padded_height, sigma,
+                       params->noise, params->cutoff);
                 break;
             case ALGORITHM_RICHARDSON_LUCY:
                 richardson_lucy(padded, restored, padded_width, padded_height, sigma,
-                                iterations, 0);
+                                iterations, 0, params->tv_weight);
                 break;
             case ALGORITHM_TV_RICHARDSON_LUCY:
                 richardson_lucy(padded, restored, padded_width, padded_height, sigma,
-                                iterations > 12 ? 12 : iterations, 1);
+                                iterations, 1, params->tv_weight);
                 break;
             case ALGORITHM_UNSHARP:
+                unsharp(padded, restored, padded_width, padded_height, sigma, params->amount);
+                break;
+            case ALGORITHM_MOTION:
             default:
-                unsharp(padded, restored, padded_width, padded_height, sigma);
+                motion(padded, restored, padded_width, padded_height, motion_length,
+                       motion_angle, params->noise, params->cutoff);
                 break;
             }
 

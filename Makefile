@@ -1,10 +1,11 @@
 CC = gcc
 PKGS = gtk+-3.0
 
-CFLAGS = -Wall -Wextra -Wpedantic -O2 $(shell pkg-config --cflags $(PKGS))
+CFLAGS = -Wall -Wextra -Wpedantic -O2 -Isrc $(shell pkg-config --cflags $(PKGS))
 LDFLAGS = $(shell pkg-config --libs $(PKGS)) -lm
 
-SRCS = src/image.c src/fft.c src/deblur.c src/blur_detect.c src/gui.c
+SRCS = src/main.c src/cli/cli.c src/image/image.c src/image/blur_detect.c \
+       src/processing/fft.c src/processing/deblur.c src/gui/gui.c
 TARGET = bin/reverse-blurring
 
 all: $(TARGET)

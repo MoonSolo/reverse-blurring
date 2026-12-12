@@ -4,9 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "blur_detect.h"
-#include "deblur.h"
-#include "image.h"
+#include "gui/gui.h"
+#include "image/blur_detect.h"
+#include "image/image.h"
+#include "processing/deblur.h"
 
 #define BACKGROUND_RED 0.12
 #define BACKGROUND_GREEN 0.12
@@ -33,6 +34,7 @@ typedef struct {
     Image *image;
     GdkPixbuf *base;
     ZoneList zones;
+    DeblurParams params[ALGORITHM_COUNT];
     unsigned char *results[ALGORITHM_COUNT];
     int result_width;
     int result_height;
@@ -58,6 +60,7 @@ typedef struct {
     AppContext *context;
     Image *image;
     ZoneSelection selection;
+    DeblurParams params[ALGORITHM_COUNT];
 } Job;
 
 typedef struct {
@@ -67,6 +70,18 @@ typedef struct {
     int width;
     int height;
 } Outcome;
+
+typedef struct {
+    AppContext *context;
+    GtkWidget *window;
+    unsigned char *pixels;
+    GdkPixbuf *pixbuf;
+    int width;
+    int height;
+    int algorithm;
+} Viewer;
+
+static void start_processing(AppContext *context);
 
 static void set_status(AppContext *context, const char *message)
 {
@@ -322,6 +337,309 @@ static gboolean on_result_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     return TRUE;
 }
 
+typedef struct {
+    AppContext *context;
+    int algorithm;
+    GtkWidget *sigma;
+    GtkWidget *iterations;
+    GtkWidget *noise;
+    GtkWidget *cutoff;
+    GtkWidget *tv_weight;
+    GtkWidget *amount;
+    GtkWidget *detect;
+    GtkWidget *angle;
+    GtkWidget *length;
+} SettingsDialog;
+
+static void on_viewer_destroy(GtkWidget *widget, gpointer data)
+{
+    Viewer *viewer = data;
+    (void)widget;
+    if (viewer->pixbuf)
+        g_object_unref(viewer->pixbuf);
+    viewer->pixbuf = NULL;
+    free(viewer->pixels);
+    viewer->pixels = NULL;
+    g_free(viewer);
+}
+
+static gboolean on_viewer_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Viewer *viewer = data;
+    (void)widget;
+    if (event->keyval == GDK_KEY_Escape) {
+        gtk_widget_destroy(viewer->window);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean on_viewer_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
+{
+    Viewer *viewer = data;
+    GtkAllocation allocation;
+    gtk_widget_get_allocation(widget, &allocation);
+
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    cairo_paint(cr);
+    if (!viewer->pixbuf || viewer->width < 1 || viewer->height < 1)
+        return TRUE;
+
+    double scale = fmin((double)allocation.width / (double)viewer->width,
+                        (double)allocation.height / (double)viewer->height);
+    cairo_save(cr);
+    cairo_translate(cr, ((double)allocation.width - (double)viewer->width * scale) / 2.0,
+                    ((double)allocation.height - (double)viewer->height * scale) / 2.0);
+    cairo_scale(cr, scale, scale);
+    gdk_cairo_set_source_pixbuf(cr, viewer->pixbuf, 0.0, 0.0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    return TRUE;
+}
+
+static int save_png(const unsigned char *pixels, int width, int height, const char *path)
+{
+    GdkPixbuf *pixbuf = gdk_pixbuf_new_from_data(pixels, GDK_COLORSPACE_RGB, FALSE, 8,
+                                                 width, height, width * 3, NULL, NULL);
+    if (!pixbuf)
+        return 0;
+    GError *error = NULL;
+    gboolean saved = gdk_pixbuf_save(pixbuf, path, "png", &error, NULL);
+    if (error)
+        g_error_free(error);
+    g_object_unref(pixbuf);
+    return saved ? 1 : 0;
+}
+
+static char *with_png_suffix(const char *path)
+{
+    size_t length = strlen(path);
+    if (length >= 4 && g_ascii_strcasecmp(path + length - 4, ".png") == 0)
+        return g_strdup(path);
+    return g_strconcat(path, ".png", NULL);
+}
+
+static void on_viewer_export(GtkButton *button, gpointer data)
+{
+    Viewer *viewer = data;
+    (void)button;
+
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        "Export image", GTK_WINDOW(viewer->window), GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
+
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "PNG images");
+    gtk_file_filter_add_pattern(filter, "*.png");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+
+    char name[128];
+    g_snprintf(name, sizeof(name), "reverse-blurring-%d.png", viewer->algorithm + 1);
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), name);
+
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char *chosen = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (chosen) {
+            char *path = with_png_suffix(chosen);
+            if (save_png(viewer->pixels, viewer->width, viewer->height, path)) {
+                char message[512];
+                const char *base = strrchr(path, '/');
+                base = base ? base + 1 : path;
+                g_snprintf(message, sizeof(message), "Saved %s.", base);
+                set_status(viewer->context, message);
+            } else {
+                set_status(viewer->context, "Cannot save this image.");
+            }
+            g_free(path);
+            g_free(chosen);
+        }
+    }
+    gtk_widget_destroy(dialog);
+}
+
+static void on_viewer_close(GtkButton *button, gpointer data)
+{
+    Viewer *viewer = data;
+    (void)button;
+    gtk_widget_destroy(viewer->window);
+}
+
+static void open_viewer(AppContext *context, int algorithm)
+{
+    if (algorithm < 0 || algorithm >= ALGORITHM_COUNT || !context->results[algorithm]
+        || context->result_width < 1 || context->result_height < 1) {
+        set_status(context, "No result to show yet.");
+        return;
+    }
+
+    Viewer *viewer = g_new0(Viewer, 1);
+    viewer->context = context;
+    viewer->algorithm = algorithm;
+    viewer->width = context->result_width;
+    viewer->height = context->result_height;
+    size_t total = (size_t)viewer->width * (size_t)viewer->height * 3;
+    viewer->pixels = malloc(total);
+    if (!viewer->pixels) {
+        g_free(viewer);
+        set_status(context, "Not enough memory to open this image.");
+        return;
+    }
+    memcpy(viewer->pixels, context->results[algorithm], total);
+    viewer->pixbuf = gdk_pixbuf_new_from_data(viewer->pixels, GDK_COLORSPACE_RGB, FALSE, 8,
+                                              viewer->width, viewer->height,
+                                              viewer->width * 3, NULL, NULL);
+
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    viewer->window = window;
+    gtk_window_set_title(GTK_WINDOW(window), algorithm_name((Algorithm)algorithm));
+    gtk_window_set_default_size(GTK_WINDOW(window), 1200, 850);
+
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_container_set_border_width(GTK_CONTAINER(root), 6);
+    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+
+    char title[160];
+    g_snprintf(title, sizeof(title), "%s  (%d x %d)",
+               algorithm_name((Algorithm)algorithm), viewer->width, viewer->height);
+    GtkWidget *label = gtk_label_new(title);
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(bar), label, TRUE, TRUE, 0);
+
+    GtkWidget *close_button = gtk_button_new_with_label("Close");
+    g_signal_connect(close_button, "clicked", G_CALLBACK(on_viewer_close), viewer);
+    gtk_box_pack_end(GTK_BOX(bar), close_button, FALSE, FALSE, 0);
+
+    GtkWidget *export_button = gtk_button_new_with_label("Export");
+    g_signal_connect(export_button, "clicked", G_CALLBACK(on_viewer_export), viewer);
+    gtk_box_pack_end(GTK_BOX(bar), export_button, FALSE, FALSE, 0);
+
+    GtkWidget *area = gtk_drawing_area_new();
+    gtk_widget_set_hexpand(area, TRUE);
+    gtk_widget_set_vexpand(area, TRUE);
+    g_signal_connect(area, "draw", G_CALLBACK(on_viewer_draw), viewer);
+
+    gtk_box_pack_start(GTK_BOX(root), bar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), area, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    g_signal_connect(window, "destroy", G_CALLBACK(on_viewer_destroy), viewer);
+    g_signal_connect(window, "key-press-event", G_CALLBACK(on_viewer_key), viewer);
+    gtk_widget_show_all(window);
+    gtk_window_fullscreen(GTK_WINDOW(window));
+    set_status(context, "Click Esc or Close to leave the full screen view.");
+}
+
+static gboolean on_result_pressed(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    AppContext *context = data;
+    if (event->button != 1)
+        return FALSE;
+    int algorithm = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "algorithm"));
+    open_viewer(context, algorithm);
+    return TRUE;
+}
+
+static GtkWidget *add_spin(GtkGrid *grid, int row, const char *label,
+                           double minimum, double maximum, double step,
+                           double value, int digits)
+{
+    GtkWidget *title = gtk_label_new(label);
+    gtk_widget_set_halign(title, GTK_ALIGN_START);
+    GtkWidget *spin = gtk_spin_button_new_with_range(minimum, maximum, step);
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(spin), digits);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), value);
+    gtk_grid_attach(grid, title, 0, row, 1, 1);
+    gtk_grid_attach(grid, spin, 1, row, 1, 1);
+    return spin;
+}
+
+static void on_detect_toggled(GtkToggleButton *button, gpointer data)
+{
+    GtkWidget *angle = data;
+    gtk_widget_set_sensitive(angle, !gtk_toggle_button_get_active(button));
+}
+
+static void on_settings_clicked(GtkButton *button, gpointer data)
+{
+    AppContext *context = data;
+    int algorithm = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "algorithm"));
+    if (algorithm < 0 || algorithm >= ALGORITHM_COUNT)
+        return;
+
+    SettingsDialog *settings = g_new0(SettingsDialog, 1);
+    settings->context = context;
+    settings->algorithm = algorithm;
+    const DeblurParams *current = &context->params[algorithm];
+
+    GtkWidget *dialog = gtk_dialog_new_with_buttons(
+        algorithm_name((Algorithm)algorithm), GTK_WINDOW(context->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Apply", GTK_RESPONSE_ACCEPT, NULL);
+    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_container_set_border_width(GTK_CONTAINER(content), 12);
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 12);
+    gtk_container_add(GTK_CONTAINER(content), grid);
+
+    int row = 0;
+    settings->sigma = add_spin(GTK_GRID(grid), row++, "Blur radius (0 = detected)",
+                               0.0, 12.0, 0.1, current->sigma, 2);
+    if (algorithm == ALGORITHM_WIENER) {
+        settings->noise = add_spin(GTK_GRID(grid), row++, "Noise floor",
+                                   0.001, 0.5, 0.005, current->noise, 3);
+        settings->cutoff = add_spin(GTK_GRID(grid), row++, "High frequency cutoff",
+                                    0.05, 1.0, 0.01, current->cutoff, 2);
+    } else if (algorithm == ALGORITHM_UNSHARP) {
+        settings->amount = add_spin(GTK_GRID(grid), row++, "Sharpening amount",
+                                    0.1, 5.0, 0.1, current->amount, 2);
+    } else if (algorithm == ALGORITHM_MOTION) {
+        settings->length = add_spin(GTK_GRID(grid), row++, "Motion length in pixels (0 = estimated)",
+                                    0, 60, 1, current->length, 0);
+        settings->angle = add_spin(GTK_GRID(grid), row++, "Direction in degrees",
+                                   0, 180, 1, current->angle >= 0.0 ? current->angle : 0.0, 0);
+        settings->detect = gtk_check_button_new_with_label("Detect the direction automatically");
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(settings->detect), current->angle < 0.0);
+        gtk_widget_set_sensitive(settings->angle, current->angle >= 0.0);
+        g_signal_connect(settings->detect, "toggled", G_CALLBACK(on_detect_toggled), settings->angle);
+        gtk_grid_attach(GTK_GRID(grid), settings->detect, 0, row++, 2, 1);
+    } else {
+        settings->iterations = add_spin(GTK_GRID(grid), row++, "Iterations",
+                                        1, 120, 1, current->iterations, 0);
+        if (algorithm == ALGORITHM_TV_RICHARDSON_LUCY)
+            settings->tv_weight = add_spin(GTK_GRID(grid), row++, "Smoothing weight",
+                                           0.001, 0.2, 0.005, current->tv_weight, 3);
+    }
+
+    gtk_widget_show_all(dialog);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        DeblurParams *params = &context->params[algorithm];
+        params->sigma = gtk_spin_button_get_value(GTK_SPIN_BUTTON(settings->sigma));
+        if (settings->iterations)
+            params->iterations = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(settings->iterations));
+        if (settings->noise)
+            params->noise = gtk_spin_button_get_value(GTK_SPIN_BUTTON(settings->noise));
+        if (settings->cutoff)
+            params->cutoff = gtk_spin_button_get_value(GTK_SPIN_BUTTON(settings->cutoff));
+        if (settings->tv_weight)
+            params->tv_weight = gtk_spin_button_get_value(GTK_SPIN_BUTTON(settings->tv_weight));
+        if (settings->amount)
+            params->amount = gtk_spin_button_get_value(GTK_SPIN_BUTTON(settings->amount));
+        if (settings->length)
+            params->length = gtk_spin_button_get_value(GTK_SPIN_BUTTON(settings->length));
+        if (settings->angle)
+            params->angle = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(settings->detect))
+                                ? -1.0
+                                : gtk_spin_button_get_value(GTK_SPIN_BUTTON(settings->angle));
+        gtk_widget_destroy(dialog);
+        g_free(settings);
+        start_processing(context);
+        return;
+    }
+    gtk_widget_destroy(dialog);
+    g_free(settings);
+}
+
 static void refresh_zone_strip(AppContext *context)
 {
     clear_container(context->zone_strip);
@@ -405,27 +723,6 @@ static gboolean apply_outcome(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-static unsigned char *extract_zone(const unsigned char *pixels, int width, const BlurZone *zone)
-{
-    unsigned char *crop = malloc((size_t)zone->width * (size_t)zone->height * 3);
-    if (!crop)
-        return NULL;
-    for (int row = 0; row < zone->height; row++)
-        memcpy(crop + (size_t)row * (size_t)zone->width * 3,
-               pixels + ((size_t)(zone->y + row) * (size_t)width + (size_t)zone->x) * 3,
-               (size_t)zone->width * 3);
-    return crop;
-}
-
-static void paste_zone(unsigned char *pixels, int width, const BlurZone *zone,
-                       const unsigned char *crop)
-{
-    for (int row = 0; row < zone->height; row++)
-        memcpy(pixels + ((size_t)(zone->y + row) * (size_t)width + (size_t)zone->x) * 3,
-               crop + (size_t)row * (size_t)zone->width * 3,
-               (size_t)zone->width * 3);
-}
-
 static gpointer work(gpointer data)
 {
     Job *job = data;
@@ -444,13 +741,17 @@ static gpointer work(gpointer data)
 
         for (int index = 0; index < outcome->zones.count; index++) {
             const BlurZone *zone = &outcome->zones.items[index];
-            unsigned char *crop = extract_zone(pixels, job->image->width, zone);
+            unsigned char *crop = image_extract_region(pixels, job->image->width, zone->x,
+                                                       zone->y, zone->width, zone->height);
             if (!crop)
                 continue;
+            DeblurParams parameters = job->params[algorithm];
+            parameters.sigma = parameters.sigma > 0.0 ? parameters.sigma : zone->sigma;
             unsigned char *restored = deblur_region(crop, zone->width, zone->height,
-                                                    (Algorithm)algorithm, zone->sigma);
+                                                    (Algorithm)algorithm, &parameters);
             if (restored) {
-                paste_zone(pixels, job->image->width, zone, restored);
+                image_paste_region(pixels, job->image->width, zone->x, zone->y,
+                                   zone->width, zone->height, restored);
                 free(restored);
             }
             free(crop);
@@ -463,10 +764,8 @@ static gpointer work(gpointer data)
     return NULL;
 }
 
-static void on_process_clicked(GtkButton *button, gpointer data)
+static void start_processing(AppContext *context)
 {
-    AppContext *context = data;
-    (void)button;
     if (!context->image || context->busy)
         return;
 
@@ -478,6 +777,8 @@ static void on_process_clicked(GtkButton *button, gpointer data)
     job->selection.y = context->selection_y;
     job->selection.width = context->selection_width;
     job->selection.height = context->selection_height;
+    for (int algorithm = 0; algorithm < ALGORITHM_COUNT; algorithm++)
+        job->params[algorithm] = context->params[algorithm];
 
     context->busy = 1;
     gtk_widget_set_sensitive(context->process_button, FALSE);
@@ -494,6 +795,12 @@ static void on_process_clicked(GtkButton *button, gpointer data)
         return;
     }
     g_thread_unref(thread);
+}
+
+static void on_process_clicked(GtkButton *button, gpointer data)
+{
+    (void)button;
+    start_processing(data);
 }
 
 static void load_image(AppContext *context, const char *path)
@@ -734,16 +1041,26 @@ static GtkWidget *build_right_panel(AppContext *context)
         GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
         gtk_container_set_border_width(GTK_CONTAINER(box), 4);
 
+        GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
         GtkWidget *label = gtk_label_new(algorithm_name((Algorithm)algorithm));
         gtk_widget_set_halign(label, GTK_ALIGN_START);
-        gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(header), label, TRUE, TRUE, 0);
+
+        GtkWidget *settings_button = gtk_button_new_with_label("Settings");
+        g_object_set_data(G_OBJECT(settings_button), "algorithm", GINT_TO_POINTER(algorithm));
+        g_signal_connect(settings_button, "clicked", G_CALLBACK(on_settings_clicked), context);
+        gtk_box_pack_end(GTK_BOX(header), settings_button, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(box), header, FALSE, FALSE, 0);
 
         GtkWidget *area = gtk_drawing_area_new();
         gtk_widget_set_size_request(area, 220, 160);
         gtk_widget_set_hexpand(area, TRUE);
         gtk_widget_set_vexpand(area, TRUE);
+        gtk_widget_set_tooltip_text(area, "Click to open the image full screen");
+        gtk_widget_add_events(area, GDK_BUTTON_PRESS_MASK);
         g_object_set_data(G_OBJECT(area), "algorithm", GINT_TO_POINTER(algorithm));
         g_signal_connect(area, "draw", G_CALLBACK(on_result_draw), context);
+        g_signal_connect(area, "button-press-event", G_CALLBACK(on_result_pressed), context);
         gtk_box_pack_start(GTK_BOX(box), area, TRUE, TRUE, 0);
 
         gtk_container_add(GTK_CONTAINER(frame), box);
@@ -763,6 +1080,8 @@ static void activate(GtkApplication *application, gpointer data)
     (void)data;
     AppContext *context = g_new0(AppContext, 1);
     context->zoom = 1.0;
+    for (int algorithm = 0; algorithm < ALGORITHM_COUNT; algorithm++)
+        deblur_default_params((Algorithm)algorithm, &context->params[algorithm]);
 
     GtkWidget *window = gtk_application_window_new(application);
     context->window = window;
@@ -790,7 +1109,7 @@ static void activate(GtkApplication *application, gpointer data)
     gtk_widget_show_all(window);
 }
 
-int main(int argc, char **argv)
+int gui_run(int argc, char **argv)
 {
     if (!gtk_init_check(&argc, &argv)) {
         g_printerr("Cannot open a display. Start WSLg or an X server, or set DISPLAY.\n");

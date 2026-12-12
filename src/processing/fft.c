@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "fft.h"
+#include "processing/fft.h"
 
 static void fft_line(double *real, double *imag, int length, int stride, int inverse)
 {
