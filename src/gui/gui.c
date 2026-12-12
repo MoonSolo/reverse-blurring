@@ -246,6 +246,28 @@ static gboolean on_canvas_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
         cairo_set_dash(cr, NULL, 0, 0.0);
     }
 
+    if (context->results[ALGORITHM_MOTION] && context->zones.count > 0) {
+        const BlurZone *zone = &context->zones.items[0];
+        double center_x = offset_x + ((double)zone->x + (double)zone->width / 2.0) * scale;
+        double center_y = offset_y + ((double)zone->y + (double)zone->height / 2.0) * scale;
+        char caption[96];
+        draw_motion_arrow(cr, center_x, center_y,
+                          context->motion.angle, context->motion.length * scale);
+        g_snprintf(caption, sizeof(caption), "motion %.0f deg, length %d px",
+                   context->motion.angle, (int)context->motion.length);
+        cairo_text_extents_t extents;
+        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 11.0);
+        cairo_text_extents(cr, caption, &extents);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.6);
+        cairo_rectangle(cr, center_x - extents.width / 2.0 - 4.0,
+                        center_y + 12.0, extents.width + 8.0, extents.height + 6.0);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, 1.0, 0.85, 0.2, 0.95);
+        cairo_move_to(cr, center_x - extents.width / 2.0, center_y + 12.0 + extents.height);
+        cairo_show_text(cr, caption);
+    }
+
     return TRUE;
 }
 
@@ -369,21 +391,6 @@ static gboolean on_result_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     cairo_paint(cr);
     cairo_restore(cr);
 
-    if (algorithm == ALGORITHM_MOTION) {
-        char caption[96];
-        draw_motion_arrow(cr,
-                          offset_x + (double)context->result_width * scale / 2.0,
-                          offset_y + (double)context->result_height * scale / 2.0,
-                          context->motion.angle, context->motion.length * scale);
-        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 11.0);
-        g_snprintf(caption, sizeof(caption), "motion %.0f deg, length %d px",
-                   context->motion.angle, (int)context->motion.length);
-        cairo_set_source_rgba(cr, 1.0, 0.85, 0.2, 0.9);
-        cairo_move_to(cr, offset_x + 8.0, offset_y + 16.0);
-        cairo_show_text(cr, caption);
-    }
-
     g_object_unref(pixbuf);
     return TRUE;
 }
@@ -446,22 +453,6 @@ static gboolean on_viewer_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     gdk_cairo_set_source_pixbuf(cr, viewer->pixbuf, 0.0, 0.0);
     cairo_paint(cr);
     cairo_restore(cr);
-
-    if (viewer->algorithm == ALGORITHM_MOTION) {
-        char caption[96];
-        draw_motion_arrow(cr,
-                          offset_x + (double)viewer->width * scale / 2.0,
-                          offset_y + (double)viewer->height * scale / 2.0,
-                          viewer->context->motion.angle,
-                          viewer->context->motion.length * scale);
-        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 13.0);
-        g_snprintf(caption, sizeof(caption), "motion %.0f deg, length %d px",
-                   viewer->context->motion.angle, (int)viewer->context->motion.length);
-        cairo_set_source_rgba(cr, 1.0, 0.85, 0.2, 0.9);
-        cairo_move_to(cr, offset_x + 12.0, offset_y + 22.0);
-        cairo_show_text(cr, caption);
-    }
     return TRUE;
 }
 
